@@ -69,15 +69,15 @@ def test_a_cold_fetch_mid_session_keeps_no_bar_for_today(tmp_path, monkeypatch):
 
 
 def test_a_gap_fill_mid_session_keeps_no_bar_for_today(tmp_path, monkeypatch):
-    # The gap fill asks up to the day after the requested end, so it is the
-    # path that pulled the open session on 2026-11-18.
+    # The gap fill once asked past the requested end and stored the open session
+    # of 2026-11-18. It now stops at the frame's last bar.
     _at(monkeypatch, tmp_path, MID_SESSION)
     holed = _frame().loc[:"2026-11-17"].copy()
     holed.loc[holed.index >= pd.Timestamp("2026-11-02"), "BBB"] = np.nan
     _seed(holed, fetched_hours_ago=0.1)
     fetch = Fetcher(_frame())
     out = cache.get_prices_cached(["AAA", "BBB"], "2026-10-01", "2026-11-18", fetch)
-    assert fetch.calls[0][2] == "2026-11-19"
+    assert fetch.calls == [(["BBB"], "2026-10-31", "2026-11-18")]
     assert out.index.max() == pd.Timestamp("2026-11-17")
     assert out["BBB"].notna().all()
 

@@ -8,6 +8,8 @@ fetch on every call.
 """
 
 import json
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -158,3 +160,94 @@ def test_other_saves_keep_the_retry_map(tmp_path, monkeypatch):
     cache._save(_holed())
     assert json.loads(cache.PRICES_META.read_text())["lag_checked"] == {
         "AAA": "2026-11-18T10:00:00+00:00"}
+
+
+def test_a_ticker_dropped_by_the_refresh_is_filled_in_the_same_call(tmp_path, monkeypatch):
+    # The 2026-12-28 failure: the refresh moved the frame end but came back
+    # without SPY, and the backtest scored against a benchmark 5 weeks old.
+    _seed(tmp_path, monkeypatch, _full().loc[:"2026-10-20"], fetched_hours_ago=30)
+    fetch = Fetcher(_full(), drop={"BBB"})
+
+    def flaky(tickers, start, end):
+        out = fetch(tickers, start, end)
+        fetch.drop = set()
+        return out
+
+    out = cache.get_prices_cached(["AAA", "BBB"], "2026-06-01", "2026-11-18", flaky)
+    assert [c[0] for c in fetch.calls] == [["AAA", "BBB"], ["BBB"]]
+    pd.testing.assert_frame_equal(out, _full()[["AAA", "BBB"]], check_freq=False)
+
+
+def test_a_ticker_left_out_of_a_fresh_refresh_is_filled(tmp_path, monkeypatch):
+    # Top performers refreshes the members without the benchmark. The cache is
+    # then fresh, so only the gap check can bring the benchmark up to date.
+    f = _full()
+    f.loc[f.index > pd.Timestamp("2026-11-13"), "BBB"] = np.nan
+    _seed(tmp_path, monkeypatch, f, fetched_hours_ago=0.1)
+    fetch = Fetcher(_full())
+    out = cache.get_prices_cached(["AAA", "BBB"], "2026-06-01", "2026-11-17", fetch)
+    assert fetch.calls == [(["BBB"], "2026-11-14", "2026-11-18")]
+    assert out.notna().all().all()
+
+
+def test_a_stale_refresh_leaves_no_hole_behind_the_tail_window(tmp_path, monkeypatch):
+    _seed(tmp_path, monkeypatch, _holed().loc[:"2026-11-10"], fetched_hours_ago=30)
+    out = cache.get_prices_cached(["AAA", "NEW"], "2026-06-01", "2026-11-18",
+                                  Fetcher(_full()))
+    assert out.notna().all().all()
+
+
+def test_overlapping_requests_download_one_at_a_time(tmp_path, monkeypatch):
+    _seed(tmp_path, monkeypatch, _full().loc[:"2026-10-20"], fetched_hours_ago=30)
+    fetch, active, peak, msgs = Fetcher(_full()), [], [], []
+    started = threading.Event()
+
+    def slow(tickers, start, end):
+        active.append(1)
+        peak.append(len(active))
+        started.set()
+        time.sleep(0.2)
+        active.pop()
+        return fetch(tickers, start, end)
+
+    members = threading.Thread(target=cache.get_prices_cached, args=(
+        ["AAA", "CCC"], "2026-06-01", "2026-11-18", slow))
+    members.start()
+    assert started.wait(5)
+    out = cache.get_prices_cached(["AAA", "BBB", "CCC"], "2026-06-01", "2026-11-18",
+                                  slow, on_status=msgs.append)
+    members.join(5)
+
+    assert max(peak) == 1
+    assert [c[0] for c in fetch.calls] == [["AAA", "CCC"], ["BBB"]]
+    assert any("Waiting" in m for m in msgs)
+    assert out.notna().all().all()
+    assert cache.lagging_tickers(pd.read_parquet(cache.PRICES_PARQUET),
+                                 ["AAA", "BBB", "CCC"]) == {}
+
+
+def test_a_failed_download_releases_the_lock(tmp_path, monkeypatch):
+    _seed(tmp_path, monkeypatch, _full().loc[:"2026-10-20"], fetched_hours_ago=30)
+    with pytest.raises(RuntimeError):
+        cache.get_prices_cached(["AAA"], "2026-06-01", "2026-11-17",
+                                Fetcher(_full(), fail=True))
+    assert not cache._FETCH_LOCK.locked()
+
+
+def test_a_filled_ticker_does_not_run_ahead_of_the_rest(tmp_path, monkeypatch):
+    # A range fetch stops the day before the requested end. The gap fill must
+    # stop there too, or the next call re-downloads every other ticker.
+    _seed(tmp_path, monkeypatch, _full().loc[:"2026-10-20"], fetched_hours_ago=30)
+    fetch = Fetcher(_full(), drop={"BBB"})
+
+    def flaky(tickers, start, end):
+        out = fetch(tickers, start, end)
+        fetch.drop = set()
+        return out
+
+    want = ["AAA", "BBB", "CCC"]
+    out = cache.get_prices_cached(want, "2026-06-01", "2026-11-17", flaky)
+    assert out.apply(lambda c: c.last_valid_index()).nunique() == 1
+    n = len(fetch.calls)
+    cache.get_prices_cached(want, "2026-06-01", "2026-11-17", flaky)
+    assert len(fetch.calls) == n

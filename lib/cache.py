@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
@@ -42,11 +43,17 @@ SPLIT_JUMP_LO = 0.72
 # frame's last bar has a hole at the tail. The meta stores one end date for the
 # whole frame, so a fetch that returns new bars for a few tickers only moves that
 # end for all of them, and the range-based delta never asks for the rest again.
-# 5 days keeps a normal 1-bar benchmark lag and a long weekend out.
+# 5 days keeps a normal 1-bar benchmark lag and a long weekend out. The gap fill
+# in get_prices_cached allows no lag at all.
 LAG_TOLERANCE_DAYS = 5
 # A lagging ticker is re-requested at most once per this window. A delisted name
 # or a Yahoo outage must not cost a fetch on every call.
 LAG_RETRY_HOURS = 6
+
+# yfinance collects download results in module globals, so 2 downloads at once
+# lose each other's tickers. The lock also stops a request from saving over
+# bars that another request wrote after this one read the cache.
+_FETCH_LOCK = threading.Lock()
 
 # Yahoo serves the bar of a session that is still open, and its close then
 # changes until the session ends. Such a bar must never reach the cache: the
@@ -303,11 +310,28 @@ def get_prices_cached(
     delta vs. what's already on disk.
 
     `fetcher(tickers, start, end) -> DataFrame` is the actual network call.
+    Calls run one at a time: see `_FETCH_LOCK`.
     """
     def status(msg: str) -> None:
         if on_status is not None:
             on_status(msg)
 
+    if not _FETCH_LOCK.acquire(blocking=False):
+        status("Waiting for another price request to finish")
+        _FETCH_LOCK.acquire()
+    try:
+        return _get_prices_locked(tickers, start, end, fetcher, status)
+    finally:
+        _FETCH_LOCK.release()
+
+
+def _get_prices_locked(
+    tickers: list[str],
+    start: str,
+    end: str,
+    fetcher: Callable[[list[str], str, str], pd.DataFrame],
+    status: Callable[[str], None],
+) -> pd.DataFrame:
     fetcher = _settled(fetcher)
     requested = pd.Timestamp(start), pd.Timestamp(end)
     requested_set = set(tickers)
@@ -361,10 +385,18 @@ def get_prices_cached(
         fetches.append((known_tickers, _d(tail_cutoff + timedelta(days=1)),
                         _d(max(requested[1], cached_end))))
 
+    merged = cached
+    for f_tickers, f_start, f_end in fetches:
+        status(f"Fetching {len(f_tickers)} ticker(s), {f_start} to {f_end}")
+        delta = fetcher(f_tickers, f_start, f_end)
+        merged = _merge(merged, delta)
+
     # 4. Tail holes. Range-based deltas cannot see a ticker that stopped short of
-    #    the frame's end, so check the data itself. Runs even on a fresh cache,
-    #    because a fresh write is exactly how the hole gets made. Throttled per
-    #    ticker so a dead name is not re-requested on every call.
+    #    the frame's end, so check the data itself, after the fetches above: Yahoo
+    #    can leave a ticker out of a batch. Runs even on a fresh cache, because a
+    #    fetch that did not include a ticker (the benchmark, say) makes the hole.
+    #    No tolerance here: the freshness window would hide a short lag for hours.
+    #    Throttled per ticker so a dead name is not re-requested on every call.
     now = datetime.now(timezone.utc)
     lag_checked: dict[str, str] = {}
     for t, ts in (meta.get("lag_checked") or {}).items():
@@ -375,7 +407,12 @@ def get_prices_cached(
             continue
     lag_fetches: list[tuple[list[str], str, str]] = []
     lag_boundaries: set = set()
-    lagging = lagging_tickers(cached, known_tickers)
+    lagging = lagging_tickers(merged, known_tickers, tolerance_days=0)
+    # The tail refetch jumps over a hole that starts before its window.
+    lagging.update({t: last for t, last
+                    in lagging_tickers(cached, known_tickers, tolerance_days=0).items()
+                    if last < tail_cutoff})
+    frame_end = merged.index.max()
     due = {}
     for t, last in lagging.items():
         checked = lag_checked.get(t)
@@ -383,7 +420,9 @@ def get_prices_cached(
             continue
         due[t] = last
     if due:
-        lag_end = _d(max(requested[1], cached_end) + timedelta(days=1))
+        # Stop at the frame's end: a ticker filled past it would leave every other
+        # ticker 1 bar short.
+        lag_end = _d(frame_end + timedelta(days=1))
         by_start: dict[pd.Timestamp, list[str]] = {}
         for t, last in due.items():
             by_start.setdefault(last, []).append(t)
@@ -394,21 +433,16 @@ def get_prices_cached(
         for t in due:
             lag_checked[t] = stamp
         held_back = len(lagging) - len(due)
-        status(f"{len(due)} ticker(s) stop before the cache end ({_d(cached_end)}); "
+        status(f"{len(due)} ticker(s) stop before the cache end ({_d(frame_end)}); "
                f"filling the gap" + (f", {held_back} retried recently" if held_back else ""))
     elif lagging:
-        status(f"{len(lagging)} ticker(s) stop before the cache end ({_d(cached_end)}); "
+        status(f"{len(lagging)} ticker(s) stop before the cache end ({_d(frame_end)}); "
                f"retried within the last {LAG_RETRY_HOURS}h, so not fetched now")
 
     if not fetches and not lag_fetches:
         status("Cache hit — skipped download")
         return _slice(cached, *requested, tickers)
 
-    merged = cached
-    for f_tickers, f_start, f_end in fetches:
-        status(f"Fetching {len(f_tickers)} ticker(s), {f_start} to {f_end}")
-        delta = fetcher(f_tickers, f_start, f_end)
-        merged = _merge(merged, delta)
     for f_tickers, f_start, f_end in lag_fetches:
         status(f"Fetching {len(f_tickers)} lagging ticker(s), {f_start} to {f_end}")
         # Best-effort, unlike the range deltas above: the cache already answers
@@ -419,7 +453,7 @@ def get_prices_cached(
             status(f"Gap fill failed ({exc}); serving the cache with the gap")
             continue
         merged = _merge(merged, delta)
-    still = lagging_tickers(merged, sorted(due))
+    still = lagging_tickers(merged, sorted(due), tolerance_days=0)
     if due:
         status(f"Gap fill: {len(due) - len(still)} of {len(due)} ticker(s) now reach "
                f"the cache end" + (f"; still short: {', '.join(sorted(still)[:6])}"
@@ -555,12 +589,13 @@ def repair(
     """One-off cache repair: scan the on-disk parquet for split-artifact
     discontinuities left by earlier delta stitches and re-fetch the affected
     tickers on one consistent basis. Returns the list of healed tickers."""
-    if _load_meta() is None:
-        return []
-    merged = pd.read_parquet(PRICES_PARQUET)
-    flagged = _detect_split_artifacts(merged, list(merged.columns))
-    if not flagged:
-        return []
-    merged = _heal_split_artifacts(merged, flagged, _settled(fetcher), status)
-    _save(merged)
-    return flagged
+    with _FETCH_LOCK:
+        if _load_meta() is None:
+            return []
+        merged = pd.read_parquet(PRICES_PARQUET)
+        flagged = _detect_split_artifacts(merged, list(merged.columns))
+        if not flagged:
+            return []
+        merged = _heal_split_artifacts(merged, flagged, _settled(fetcher), status)
+        _save(merged)
+        return flagged

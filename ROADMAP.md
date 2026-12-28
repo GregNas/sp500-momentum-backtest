@@ -462,6 +462,13 @@ Found during the build:
   on the real cache moved the 2026-11-18 close of SPY from 731.69 to 730.20. Tests:
   `tests/test_cache_session.py`.
 
+- Fixed on 2026-12-28: 2 price requests at the same time lost tickers. yfinance keeps download
+  results in module globals, so the page's Top performers fetch and a backtest started during it
+  took each other's results. SPY and AVGO stayed at 2026-11-20 while the rest moved to 2026-12-24,
+  and the backtest scored against the old SPY. `cache.get_prices_cached` now runs one request at a
+  time. It also checks for short tickers after the download instead of before it, with no 5-day
+  tolerance, and fills them up to the frame's last bar. Tests: `tests/test_cache_lag.py`.
+
 The same review measured 2 more ideas that have no spec yet: a concentration readout with an
 optional sector cap, and a volatility target. It tested a rank buffer and dropped it: on the
 1-month signal turnover fell only from 1118% to 956% a year, and on the 12-1 signal Sharpe fell
