@@ -6,11 +6,17 @@ mostly about failure modes.
 """
 
 import json
+import threading
+import time
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
 from lib import earnings
+
+# The cache refuses a date that has passed, so a cached date must stay ahead of
+# the day the tests run.
+UPCOMING = (date.today() + timedelta(days=30)).isoformat()
 
 
 @pytest.fixture
@@ -19,6 +25,15 @@ def cache_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(earnings, "EARNINGS_JSON", tmp_path / "earnings_dates.json")
     monkeypatch.delenv("MOMENTUM_OFFLINE", raising=False)
     return tmp_path
+
+
+@pytest.fixture
+def asked(monkeypatch):
+    """The tickers that reached the network step. next_earnings swallows a fetch
+    error, so a fake that raises would go unnoticed."""
+    seen = []
+    monkeypatch.setattr(earnings, "_fetch_one", lambda t: seen.append(t) or UPCOMING)
+    return seen
 
 
 def _write(path, entries):
@@ -31,22 +46,19 @@ def _stamp(hours_ago=0):
 
 # ---- cache and TTL ----
 
-def test_fresh_cache_is_served_without_network(cache_dir):
+def test_fresh_cache_is_served_without_network(cache_dir, asked):
     _write(earnings.EARNINGS_JSON,
-           {"AAA": {"date": "2026-08-01", "fetched_at": _stamp(1)}})
-
-    def boom(_):                     # would be called only on a cache miss
-        raise AssertionError("network must not be touched on a fresh hit")
-
-    out = earnings.next_earnings(["AAA"], allow_network=True)
-    assert out == {"AAA": "2026-08-01"}
+           {"AAA": {"date": UPCOMING, "fetched_at": _stamp(1)}})
+    assert earnings.next_earnings(["AAA"], allow_network=True) == {"AAA": UPCOMING}
+    assert asked == []
 
 
 def test_stale_cache_entry_is_a_miss(cache_dir):
-    _write(earnings.EARNINGS_JSON,
-           {"AAA": {"date": "2026-08-01",
-                    "fetched_at": _stamp(earnings.TTL_HOURS + 1)}})
-    assert earnings.load_cached(["AAA"]) == {}
+    _write(earnings.EARNINGS_JSON, {
+        "OLD": {"date": UPCOMING, "fetched_at": _stamp(earnings.TTL_HOURS + 1)},
+        "NEW": {"date": UPCOMING, "fetched_at": _stamp(earnings.TTL_HOURS - 1)},
+    })
+    assert earnings.load_cached(["OLD", "NEW"]) == {"NEW": UPCOMING}
 
 
 def test_cached_none_is_remembered_so_a_blank_is_not_refetched(cache_dir):
@@ -63,31 +75,27 @@ def test_corrupt_cache_file_is_a_miss_not_a_crash(cache_dir):
     assert earnings.next_earnings([], allow_network=False) == {}
 
 
-def test_offline_env_var_skips_the_network(cache_dir, monkeypatch):
+def test_offline_env_var_skips_the_network(cache_dir, asked, monkeypatch):
     monkeypatch.setenv("MOMENTUM_OFFLINE", "1")
-    monkeypatch.setattr(earnings, "_fetch_one",
-                        lambda t: (_ for _ in ()).throw(AssertionError("no network")))
     assert earnings.next_earnings(["AAA"]) == {}
+    assert asked == []
 
 
-def test_allow_network_false_skips_the_network(cache_dir, monkeypatch):
-    monkeypatch.setattr(earnings, "_fetch_one",
-                        lambda t: (_ for _ in ()).throw(AssertionError("no network")))
+def test_allow_network_false_skips_the_network(cache_dir, asked):
     assert earnings.next_earnings(["AAA"], allow_network=False) == {}
+    assert asked == []
 
 
 # ---- fetch behaviour ----
 
-def test_results_are_cached_after_a_fetch(cache_dir, monkeypatch):
-    monkeypatch.setattr(earnings, "_fetch_one", lambda t: "2026-09-09")
+def test_results_are_cached_after_a_fetch(cache_dir, asked):
     out = earnings.next_earnings(["AAA", "BBB"])
-    assert out == {"AAA": "2026-09-09", "BBB": "2026-09-09"}
+    assert out == {"AAA": UPCOMING, "BBB": UPCOMING}
     blob = json.loads(earnings.EARNINGS_JSON.read_text())
-    assert blob["AAA"]["date"] == "2026-09-09"
+    assert blob["AAA"]["date"] == UPCOMING
     # Second call is served from disk.
-    monkeypatch.setattr(earnings, "_fetch_one",
-                        lambda t: (_ for _ in ()).throw(AssertionError("cached")))
     assert earnings.next_earnings(["AAA", "BBB"]) == out
+    assert sorted(asked) == ["AAA", "BBB"]
 
 
 def test_a_failing_ticker_is_absent_rather_than_fatal(cache_dir, monkeypatch):
@@ -217,16 +225,18 @@ def test_a_cached_date_that_has_passed_is_a_miss(cache_dir):
 def test_the_budget_is_actually_enforced(cache_dir, monkeypatch):
     """as_completed with no timeout, or exiting a `with ThreadPoolExecutor` block,
     would wait for every future and defeat the budget."""
-    import time as _time
     monkeypatch.setattr(earnings, "BUDGET_S", 0.4)
+    release = threading.Event()
 
     def slow(t):
-        _time.sleep(30)
-        return "2026-09-09"
+        release.wait(30)
+        return UPCOMING
 
     monkeypatch.setattr(earnings, "_fetch_one", slow)
-    t0 = _time.monotonic()
+    t0 = time.monotonic()
     out = earnings.next_earnings(["AAA", "BBB"])
-    elapsed = _time.monotonic() - t0
+    elapsed = time.monotonic() - t0
+    # Python waits for worker threads at exit, so let them go.
+    release.set()
     assert elapsed < 5, f"budget not enforced: took {elapsed:.1f}s"
     assert out == {}          # nothing arrived, so no badges
