@@ -1,9 +1,90 @@
 # Approximate point-in-time S&P 500 membership
 
 **Date:** 2026-07-28
-**Status:** Proposed
+**Status:** Built 2026-12-28. On by default for sp500 since the same day, by the owner's decision (question 18).
 **Effort:** L
 **Depends on:** nothing (lands cleanly before or after `additional-universes`; if that ships first, clone its per-universe JSON-cache helpers instead of the legacy `load_metadata`/`save_metadata` pair)
+
+## As built (2026-12-28)
+
+Read this before the design below. The build differs from it in 8 places:
+
+1. **The change table moved.** It is no longer on the list page. It is on "Historical components
+   of the S&P 500", with the same columns and 418 rows. `data.get_sp500_changes` tries that page
+   first and the list page second.
+2. **"Date added" fills the gaps in the table.** 17 current names have a "Date added" of 2010 or
+   later and no row under today's ticker, mostly because of a rename (META was added as FB, ECHO
+   as SATS). From the table alone they count as members for all of history. `membership_snapshots`
+   takes `date_added` and uses it only for names the table does not list. `get_sp500_metadata` now
+   stores `date_added` and `sub_industry`.
+3. **`membership_coverage` takes the masked signal.** `months_below_top_n` then counts names that
+   can be ranked, not only names that were members.
+4. **The payload carries `requested` and `supported`.** The badge shows only for a universe that
+   supports the mask. It sits in the performance panels, not in the chart legend.
+5. **An empty event study is a 400.** It was a 500 before this change too, and the mask makes it
+   easier to reach.
+6. **Former members are ranked too**, in the months they belonged. See the next section. The design
+   below leaves them out.
+7. **`pointInTime` defaults to `true`**, in `BacktestParams` and in `DEFAULT_PARAMS`. Sending `false`
+   gives the old output exactly. ETF universes ignore the setting.
+8. **An old change table is still used.** When neither page can be read, `get_sp500_changes` serves the
+   copy on disk with `stale: True`, and the run shows its date as a warning. Otherwise a Wikipedia
+   problem would move the default result from +81% to +291%.
+
+### Former members
+
+A point-in-time run asks Yahoo for every company that was a member in the window and is not one now.
+`data.get_prices(..., optional=True)` leaves out what Yahoo does not have, asks again after 7 days,
+and never fails the run. The live target, Top performers and `UNIVERSE_SIZE` still use today's list
+only (I1), and a run without the mask does not fetch or rank them (I2).
+
+A ticker is reused after its company leaves the market, so the prices under it can belong to another
+company. `analysis.former_member_columns` refuses a former member when:
+
+- it has no price while it was a member (ANSS, INFO, SBNY),
+- more than 25% of its days as a member have an unchanged price (CPWR, EP),
+- the change table says it was acquired and the ticker still trades 90 days later (GENZ, KG, SII),
+- its prices start more than 31 days after its membership does.
+
+On the 352 former members since 2001, no price series of a wrong company got through. The last rule
+also refuses 5 real companies, whose join date the table does not have: UA from about 14 years back,
+and CPRI, GNW, UAA and WU at 25 years. At 5 and 10 years no real company is refused.
+
+| Window | Former members | Ranked | Members at the start | Of those, without prices |
+|---|---|---|---|---|
+| 5 years | 95 | 55 | 504 | 39 |
+| 10 years | 199 | 93 | 502 | 89 |
+| 14 years | 281 | 104 | 497 | 139 |
+
+Measured in the app on 2026-12-28, top 10, 10 bps per side, CAGR of today's members, then
+point-in-time with former members:
+
+| Window, rank | 1m hold | 3m hold | 6m hold | SPY |
+|---|---|---|---|---|
+| 5 years, 1m | 30.2% / 12.1% | 31.7% / 16.1% | 34.7% / 16.5% | 11.1% |
+| 5 years, 6m | 75.7% / 23.2% | 78.7% / 29.4% | 74.3% / 26.7% | 12.3% |
+| 10 years, 1m | 25.3% / 10.6% | 32.1% / 15.0% | 35.2% / 16.9% | 14.8% |
+| 10 years, 6m | 57.6% / 19.8% | 62.7% / 23.4% | 56.9% / 22.3% | 14.1% |
+
+The claim that the masked result is a floor is too strong and is not in the UI copy. The companies
+with no prices here include takeovers, which often end at a premium, so the error can go both ways.
+
+**Measured** before former members were added, at top 10, 10 bps per side, with December 2026 excluded. Each cell is today's members,
+then point-in-time members:
+
+| Rank, hold | CAGR 2014-01 to 2021-11 | CAGR 2021-12 to 2026-11 | Sharpe 2021-12 to 2026-11 |
+|---|---|---|---|
+| 1m, 1m | 17.0% / 10.0% | 31.3% / 10.7% | 0.91 / 0.49 |
+| 1m, 3m | 24.1% / 12.6% | 33.1% / 15.9% | 1.05 / 0.73 |
+| 1m, 6m | 27.2% / 17.1% | 37.4% / 18.3% | 1.19 / 0.83 |
+| 6m, 3m | 42.4% / 20.3% | 68.7% / 28.5% | 1.41 / 0.87 |
+| 12-1, 3m | 28.9% / 15.6% | 53.9% / 19.2% | 1.19 / 0.66 |
+| Equal weight, all names | 18.1% / 15.3% | 14.2% / 11.3% | 0.90 / 0.76 |
+| SPY | 14.2% | 11.3% | 0.77 |
+
+In the recent window, 256 of the 600 monthly picks of the 6-month ranking (43%) were not members on
+the pick date. They returned 8.1% in the next month on average, against 3.3% for members. The table
+alone, "Date added" alone and both together give the same result to within 0.6 points of CAGR.
 
 ## Problem
 

@@ -117,6 +117,8 @@ Added 2026-11-18, after batches 1 and 2 shipped. Status: Approved, not built. Su
 
 ## Batch 3 - Point-in-time membership
 
+Built 2026-12-28. See Progress for the result.
+
 | | |
 |---|---|
 | **Specs** | [Approximate point-in-time S&P 500 membership](docs/superpowers/specs/2026-07-28-point-in-time-membership.md) (L) |
@@ -469,7 +471,86 @@ Found during the build:
   time. It also checks for short tickers after the download instead of before it, with no 5-day
   tolerance, and fills them up to the frame's last bar. Tests: `tests/test_cache_lag.py`.
 
-The same review measured 2 more ideas that have no spec yet: a concentration readout with an
+**Batch 3 built 2026-12-28**, on by default for sp500:
+[Point-in-time membership](docs/superpowers/specs/2026-07-28-point-in-time-membership.md). The spec
+has an "As built" section with the differences and the measured table. Tests:
+`tests/test_membership.py`.
+
+Most of the measured edge was survivorship bias. At the default settings over 5 years, the
+1-month-hold sleeve goes from +291% to +81%, against +72% for SPY. Event-study horizons with
+|t| of 2 or more go from 9 of 12 to 0 of 12. No ranking tested beats the equal-weight average of the
+members with a t-stat of 2 in either window. The 3-month and 6-month rankings score 0.8 to 1.7. Every return quoted earlier in this file used today's members and is
+too high.
+
+Decisions:
+- Q18 (default on for sp500): yes, decided by the owner on 2026-12-28. `pointInTime: false` gives the
+  old output exactly.
+- Q19: warn on a window that starts before 2010, as specced.
+- Q20: the Reason column is not used to work out membership, as specced. "Date added" covers most
+  renames instead. It is read for one check: a company that was acquired and still trades is another
+  company under the same ticker.
+- Q21: the masked numbers are in the spec, for the owner to accept.
+
+Not changed: a ledger backfill still ranks today's list at a past month-end, so a reconstructed
+target can hold a name that joined the index later.
+
+**Former members added to point-in-time runs on 2026-12-28.** The run also ranks companies that
+have left the index, in the months they belonged, when Yahoo still has their prices: 55 of 95 over
+5 years, 93 of 199 over 10. 39 of the 504 members at the start of the 5-year window still have no
+usable prices. The effect goes both ways: the default 1-month-hold sleeve moves from +69% to +81%,
+and the 6-month ranking with a 3-month hold from 33.4% to 29.4% a year. The spec has the rules that
+keep out reused tickers. Tests: `tests/test_membership.py`, `tests/test_cache_optional.py`.
+
+The price cache changed with it:
+- Each ticker has its own start date. A longer window for some tickers no longer hides a hole in the
+  others.
+- Adding a ticker to a fresh cache no longer re-downloads every stock with a big past move.
+- A window that opens on a weekend no longer fetches that weekend on every run. A repeated 25-year
+  run went from 82 to 16 seconds.
+
+**2 ideas measured on point-in-time members on 2026-12-28 and not built:**
+- Sector cap (at most 3 of 10 per sector). With a ranking of 6 months or longer it cut the
+  2021-12 to 2026-11 max drawdown by 11 to 21 points and cost 0.6 to 14 points of CAGR. From 2014 to
+  2021 it did not cut the drawdown. With a 3-month ranking it cost 7 to 11 points of CAGR for less
+  than 3 points of drawdown. It is a risk control, not a source of return.
+- Industry-group board (GICS sub-industries ranked by momentum). The 5 strongest groups by 6-month
+  return earned 14.3% and 19.4% a year in the 2 windows, before costs. The 5 weakest earned 11.6%
+  and 20.0%. Neither differs from equal weight at a t-stat of 2.
+
+**S&P 400 measured on point-in-time members on 2026-12-28: it does not help.** The names that made
+the old numbers were bought before they joined the S&P 500, so mid-caps looked like the next place
+to look. Of those 256 early picks, only 83 were S&P 400 members at the time. The other 173 were in
+neither index.
+
+The test used every company that was in either index since 2012 and still has prices on Yahoo, so
+former members count too. Top 10, 3-month hold, 10 bps per side, CAGR / Sharpe / max drawdown:
+
+| Universe, rank | 2014-01 to 2021-11 | 2021-12 to 2026-11 |
+|---|---|---|
+| S&P 500, 1m | 10.8% / 0.64 / -35% | 15.8% / 0.72 / -20% |
+| S&P 500, 6m | 17.9% / 1.03 / -21% | 24.2% / 0.78 / -33% |
+| S&P 400, 1m | 8.2% / 0.46 / -50% | -4.4% / -0.06 / -32% |
+| S&P 400, 6m | 17.1% / 0.81 / -47% | 8.6% / 0.42 / -40% |
+| Both together, 6m | 19.0% / 0.94 / -41% | 27.9% / 0.82 / -36% |
+| Equal weight S&P 500 | 13.1% / 0.87 / -27% | 9.4% / 0.64 / -21% |
+| Equal weight S&P 400 | 12.2% / 0.71 / -33% | 8.5% / 0.53 / -21% |
+| SPY | 14.2% / 1.03 / -19% | 11.3% / 0.77 / -24% |
+
+- No universe or ranking beats its own equal-weight average with a t-stat of 2.
+- The edge in the S&P 500 sits in a few names. With 30 names in place of 10, the 6-month ranking
+  falls to 13.1% a year in the recent window. The rank correlation between the 6-month signal and
+  the next month's return is 0.006 (t 0.3) in the S&P 500 and 0.004 (t 0.2) in the S&P 400.
+- Price coverage of the S&P 400 is thin early on: 246 of 425 members at the end of 2013, 342 of 404
+  at the end of 2021. The missing ones are takeovers and failures, so read the early column with care.
+- Former S&P 500 members that still trade can be priced: 467 of 504 at the end of 2021, against 420
+  from today's list. They lower the 6-month result from 28.5% to 24.2% a year.
+- The S&P 400 changes are split over 2 Wikipedia pages. The list page is current, and its dates need
+  the footnote marks removed. The history page stops at August 2026.
+
+For batch 5 this means: build S&P 400 only for another reason than return. Nasdaq-100 is not
+measured.
+
+The review of 2026-11-18 measured 2 more ideas that have no spec yet: a concentration readout with an
 optional sector cap, and a volatility target. It tested a rank buffer and dropped it: on the
 1-month signal turnover fell only from 1118% to 956% a year, and on the 12-1 signal Sharpe fell
 from 1.37 to 1.23. The hold sleeves already cut turnover better.

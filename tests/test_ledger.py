@@ -33,7 +33,7 @@ def _point_ledger_at(tmp_path, monkeypatch):
 def _point_cache_at(tmp_path, monkeypatch):
     """Patch every path ``cache.clear()`` touches, not just the 3 that
     ``test_cache_corrupt._point_cache_at`` patches: ``clear()`` iterates
-    ``(PRICES_PARQUET, PRICES_META, TICKERS_JSON, SP500_META_JSON)``, so a test
+    ``(PRICES_PARQUET, PRICES_META, TICKERS_JSON, SP500_META_JSON, SP500_CHANGES_JSON)``, so a test
     that calls it with only the first 3 redirected would unlink the developer's
     real ``cache/tickers.json`` and ``cache/sp500_meta.json`` and force a
     Wikipedia re-scrape on the next run (a hard failure on an airgapped box)."""
@@ -44,6 +44,7 @@ def _point_cache_at(tmp_path, monkeypatch):
     monkeypatch.setattr(cache, "PRICES_META", cache_dir / "prices_meta.json")
     monkeypatch.setattr(cache, "TICKERS_JSON", cache_dir / "tickers.json")
     monkeypatch.setattr(cache, "SP500_META_JSON", cache_dir / "sp500_meta.json")
+    monkeypatch.setattr(cache, "SP500_CHANGES_JSON", cache_dir / "sp500_changes.json")
     return cache_dir
 
 

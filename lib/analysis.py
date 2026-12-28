@@ -5,6 +5,8 @@ Pure functions over monthly-return DataFrames/Series. No I/O.
 
 from __future__ import annotations
 
+import re
+
 import numpy as np
 import pandas as pd
 
@@ -20,6 +22,7 @@ def momentum_signal(
     monthly_returns: pd.DataFrame,
     rank_lookback: int,
     skip_months: int = 0,
+    membership: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """The ranking signal: trailing ``rank_lookback``-month compounded return,
     optionally ending ``skip_months`` before the formation month.
@@ -33,6 +36,11 @@ def momentum_signal(
     Every ranking consumer (event study, backtest, cohorts, rebalance schedule,
     sector breakdown) must source its signal here so signal changes propagate
     to all of them consistently.
+
+    ``membership`` (see :func:`membership_mask`) blanks the signal of names that
+    were not index members at the formation month, which makes them unrankable.
+    It never touches ``monthly_returns``: a pick that leaves the index mid-hold
+    must keep its realized return.
     """
     if rank_lookback == 1:
         signal = monthly_returns
@@ -40,7 +48,146 @@ def momentum_signal(
         signal = (1 + monthly_returns).rolling(rank_lookback).apply(np.prod) - 1
     if skip_months:
         signal = signal.shift(skip_months)
+    if membership is not None:
+        # .where, not an in-place write: at rank_lookback=1 signal IS the
+        # caller's monthly_returns.
+        signal = signal.where(membership.reindex(
+            index=signal.index, columns=signal.columns, fill_value=True))
     return signal
+
+
+def membership_snapshots(
+    current: list[str],
+    changes: list[dict],
+    index: pd.DatetimeIndex,
+    date_added: dict[str, str | None] | None = None,
+) -> dict[pd.Timestamp, frozenset]:
+    """Approximate index membership at each date in ``index``, walking
+    ``changes`` backward from today's ``current`` list.
+
+    A change effective on or before a date is already part of that date's
+    snapshot; only later changes are reversed.
+
+    ``date_added`` covers current names whose addition ``changes`` does not list
+    under today's ticker, most often because the company was renamed since.
+    Without it such a name counts as a member for all of history. A name that
+    ``changes`` does list keeps those dates.
+    """
+    members = set(current)
+    if date_added:
+        listed = {c["added"] for c in changes}
+        changes = changes + [
+            {"date": date_added[t], "added": t, "removed": None}
+            for t in current if t not in listed and date_added.get(t)
+        ]
+    pending = sorted(index, reverse=True)
+    out: dict[pd.Timestamp, frozenset] = {}
+    at = 0
+    for change in sorted(changes, key=lambda c: c["date"], reverse=True):
+        effective = pd.Timestamp(change["date"])
+        while at < len(pending) and pending[at] >= effective:
+            out[pending[at]] = frozenset(members)
+            at += 1
+        if at == len(pending):
+            break
+        if change["added"]:
+            members.discard(change["added"])
+        if change["removed"]:
+            members.add(change["removed"])
+    for ts in pending[at:]:
+        out[ts] = frozenset(members)
+    return out
+
+
+def membership_mask(
+    index: pd.DatetimeIndex,
+    columns,
+    snapshots: dict[pd.Timestamp, frozenset],
+) -> pd.DataFrame:
+    """Bool frame, ``index`` x ``columns``: was the ticker a member then?
+
+    A date with no snapshot is all True, so a month that cannot be reconstructed
+    never empties the universe."""
+    rows = [[True] * len(columns) if ts not in snapshots
+            else [c in snapshots[ts] for c in columns] for ts in index]
+    return pd.DataFrame(rows, index=index, columns=columns, dtype=bool)
+
+
+# A listed stock closes unchanged on a few percent of days at most. A dead ticker
+# taken over by an over-the-counter company shows 59% to 84%.
+FROZEN_DAY_SHARE = 0.25
+# An acquired company stops trading. A ticker that still trades this many days
+# after its owner was acquired belongs to another company.
+ACQUIRED_GRACE_DAYS = 90
+
+_ACQUIRED = re.compile(r"acqui|merge|bought|purchas|taken private|buyout", re.IGNORECASE)
+_NAME_FILLER = {"the", "inc", "corp", "corporation", "company", "group", "holdings"}
+
+
+def _was_acquired(change: dict) -> bool:
+    """Does the change's reason say that the removed company itself was bought?
+    Reasons often describe another company's deal, so its name must appear."""
+    words = [w for w in re.findall(r"[a-z0-9]{3,}", change.get("removed_name", "").lower())
+             if w not in _NAME_FILLER]
+    reason = change.get("reason", "")
+    return bool(words and _ACQUIRED.search(reason)
+                and re.search(rf"\b{words[0]}\b", reason.lower()))
+
+
+def former_member_columns(prices: pd.DataFrame, mask: pd.DataFrame,
+                          changes: list[dict]) -> list[str]:
+    """The former members in ``prices`` whose bars can be ranked.
+
+    A ticker is reused after its company leaves the market, so the bars under a
+    former member's ticker may belong to another company. A column is refused when
+    it has no bar while a member, when most of those bars never move, when its
+    company was acquired and it still trades, and when its bars start after its
+    membership does. The last case also covers a real company whose join date the
+    change table does not have under this ticker.
+    """
+    removed: dict[str, dict] = {}
+    for change in sorted(changes, key=lambda c: c["date"], reverse=True):
+        if change["removed"]:
+            removed.setdefault(change["removed"], change)
+    in_month = mask.reindex(prices.index, method="bfill")
+    out: list[str] = []
+    for t in prices.columns:
+        bars = prices[t].dropna()
+        months = mask.index[mask[t]]
+        if bars.empty or not len(months):
+            continue
+        if bars.index[0] > months[0] + pd.Timedelta(days=31):
+            continue
+        left = removed.get(t)
+        if (left and _was_acquired(left) and bars.index[-1] > pd.Timestamp(left["date"])
+                + pd.Timedelta(days=ACQUIRED_GRACE_DAYS)):
+            continue
+        held = bars[in_month[t].reindex(bars.index).eq(True)].pct_change().dropna()
+        if held.empty or (held == 0).mean() > FROZEN_DAY_SHARE:
+            continue
+        out.append(t)
+    return out
+
+
+def membership_coverage(mask: pd.DataFrame, monthly_returns: pd.DataFrame,
+                        signal: pd.DataFrame, top_n: int, warmup: int = 0) -> dict:
+    """How many members each month can rank, over the formation months.
+
+    A member counts when it has a return that month. ``signal`` is the masked
+    signal, so ``months_below_top_n`` lists the formation months the rankers skip
+    because fewer than ``top_n`` members have a rankable price history. The first
+    ``warmup`` rows have no signal by construction and are left out of that list.
+    """
+    counts = (mask & monthly_returns.notna()).sum(axis=1)
+    rankable = signal.notna().sum(axis=1).iloc[warmup:]
+    return {
+        "months": int(len(mask)),
+        "first_month": mask.index[0].strftime("%Y-%m"),
+        "members_first_month": int(counts.iloc[0]),
+        "min_members": int(counts.min()),
+        "months_below_top_n": [d.strftime("%Y-%m")
+                               for d in rankable.index[rankable < top_n]],
+    }
 
 
 def event_study(
@@ -50,6 +197,7 @@ def event_study(
     horizon: int,
     skip_months: int = 0,
     benchmark_monthly: pd.Series | None = None,
+    membership: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """For every month t, identify top_n stocks by trailing rank_lookback return,
     then record their average return at t+1, t+2, ..., t+horizon.
@@ -63,7 +211,8 @@ def event_study(
     """
     rows = []
 
-    ranking_signal = momentum_signal(monthly_returns, rank_lookback, skip_months)
+    ranking_signal = momentum_signal(monthly_returns, rank_lookback, skip_months,
+                                     membership=membership)
     bench = (benchmark_monthly.reindex(monthly_returns.index)
              if benchmark_monthly is not None else None)
 
@@ -183,6 +332,7 @@ def momentum_backtest_detail(
     skip_months: int = 0,
     cost_bps: float = 0.0,
     signal: pd.DataFrame | None = None,
+    membership: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Jegadeesh-Titman sleeves plus the turnover and trading cost they imply.
 
@@ -218,10 +368,12 @@ def momentum_backtest_detail(
 
     ``signal`` lets a caller that already holds :func:`momentum_signal`'s output
     pass it in instead of paying for it again; it is read, never mutated.
-    ``signal=None`` reproduces the internal call exactly.
+    ``signal=None`` reproduces the internal call exactly. A caller that passes
+    ``signal`` masks it itself; ``membership`` only reaches the internal call.
     """
     if signal is None:
-        signal = momentum_signal(monthly_returns, rank_lookback, skip_months)
+        signal = momentum_signal(monthly_returns, rank_lookback, skip_months,
+                                 membership=membership)
 
     picks_cache: dict[int, pd.Index | None] = {}
 
@@ -287,6 +439,7 @@ def momentum_backtest(
     hold_period: int,
     rank_lookback: int,
     skip_months: int = 0,
+    membership: pd.DataFrame | None = None,
 ) -> pd.Series:
     """Gross monthly return series of the overlapping-sleeve momentum strategy.
 
@@ -295,7 +448,7 @@ def momentum_backtest(
     """
     detail = momentum_backtest_detail(
         monthly_returns, top_n=top_n, hold_period=hold_period,
-        rank_lookback=rank_lookback, skip_months=skip_months,
+        rank_lookback=rank_lookback, skip_months=skip_months, membership=membership,
     )
     return detail["gross"].rename(f"momentum_top{top_n}_hold{hold_period}")
 
@@ -306,6 +459,7 @@ def recent_picks(
     rank_lookback: int,
     n_cohorts: int = 6,
     skip_months: int = 0,
+    membership: pd.DataFrame | None = None,
 ) -> list[dict]:
     """Last `n_cohorts` cohorts that have a realized 1-month forward return.
 
@@ -314,7 +468,8 @@ def recent_picks(
     forward return the cohort mean averages over (None where the ticker has no
     bar that month). Newest cohort first.
     """
-    ranking_signal = momentum_signal(monthly_returns, rank_lookback, skip_months)
+    ranking_signal = momentum_signal(monthly_returns, rank_lookback, skip_months,
+                                     membership=membership)
 
     out: list[dict] = []
     last_realized_idx = len(monthly_returns) - 2  # need t+1 to exist
@@ -345,6 +500,7 @@ def rebalance_schedule(
     rank_lookback: int,
     n_months: int = 13,
     skip_months: int = 0,
+    membership: pd.DataFrame | None = None,
 ) -> list[dict]:
     """Month-by-month trade list for a fully rebalanced top-N portfolio
     (the 1-month-hold sleeve): what enters, what exits, what stays.
@@ -357,7 +513,8 @@ def rebalance_schedule(
     ({ticker: float | None}) — the realized forward return of that month's
     picks (month-to-date when the following month is still in progress).
     """
-    ranking_signal = momentum_signal(monthly_returns, rank_lookback, skip_months)
+    ranking_signal = momentum_signal(monthly_returns, rank_lookback, skip_months,
+                                     membership=membership)
 
     picks_cache: dict[int, list | None] = {}
 
@@ -618,6 +775,7 @@ def live_rebalance(
     rank_lookback: int,
     n_months: int = 13,
     skip_months: int = 0,
+    membership: pd.DataFrame | None = None,
 ) -> list[dict]:
     """Rebalance trade list for the dashboard: a live "as of today" target row
     on top, followed by the completed month-end rebalance rows.
@@ -628,12 +786,15 @@ def live_rebalance(
     rebalance). The in-progress (partial) month is dropped from the history rows
     so it isn't shown twice. History rows are the untouched month-end sleeve.
 
+    ``membership`` masks the history rows only. The live row ranks today's list,
+    which is the correct membership for today.
+
     Falls back to the raw :func:`rebalance_schedule` output if there isn't enough
     daily data to form a live target.
     """
     history = rebalance_schedule(
         monthly_returns, top_n=top_n, rank_lookback=rank_lookback, n_months=n_months,
-        skip_months=skip_months,
+        skip_months=skip_months, membership=membership,
     )
     live = current_target(
         prices, top_n=top_n, rank_lookback=rank_lookback, skip_months=skip_months,
@@ -698,12 +859,14 @@ def cohort_sector_breakdown(
     sector_map: dict[str, str],
     n_cohorts: int = 12,
     skip_months: int = 0,
+    membership: pd.DataFrame | None = None,
 ) -> list[dict]:
     """For the last `n_cohorts` cohorts, count picks per GICS sector.
 
     Returns newest-first list of {month: 'YYYY-MM', sectors: {sector: count}}.
     """
-    ranking_signal = momentum_signal(monthly_returns, rank_lookback, skip_months)
+    ranking_signal = momentum_signal(monthly_returns, rank_lookback, skip_months,
+                                     membership=membership)
 
     out: list[dict] = []
     for i in range(len(monthly_returns) - 1, rank_lookback - 2 + skip_months, -1):

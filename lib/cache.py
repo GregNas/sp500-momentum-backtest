@@ -24,6 +24,7 @@ PRICES_PARQUET = CACHE_DIR / "prices.parquet"
 PRICES_META = CACHE_DIR / "prices_meta.json"
 TICKERS_JSON = CACHE_DIR / "tickers.json"
 SP500_META_JSON = CACHE_DIR / "sp500_meta.json"
+SP500_CHANGES_JSON = CACHE_DIR / "sp500_changes.json"
 
 TICKERS_TTL_HOURS = 24
 TAIL_REFETCH_DAYS = 2     # how many days at the tail to re-pull when the cache is stale
@@ -49,6 +50,11 @@ LAG_TOLERANCE_DAYS = 5
 # A lagging ticker is re-requested at most once per this window. A delisted name
 # or a Yahoo outage must not cost a fetch on every call.
 LAG_RETRY_HOURS = 6
+
+# An optional ticker that Yahoo left out is not asked for again before this. The
+# short wait is for a fetch that returned nothing at all, which can be an outage.
+NO_DATA_RETRY_DAYS = 7
+NO_DATA_RETRY_HOURS_EMPTY = 6
 
 # yfinance collects download results in module globals, so 2 downloads at once
 # lose each other's tickers. The lock also stops a request from saving over
@@ -146,6 +152,37 @@ def save_metadata(metadata: dict[str, dict]) -> None:
     }))
 
 
+# ---------- S&P 500 index changes (point-in-time membership) ----------
+
+def load_changes(any_age: bool = False) -> dict | None:
+    """``{fetched_at, changes, dropped}`` from disk, or None past the TTL unless
+    ``any_age``."""
+    if not SP500_CHANGES_JSON.exists():
+        return None
+    try:
+        blob = json.loads(SP500_CHANGES_JSON.read_text())
+        fetched = datetime.fromisoformat(blob["fetched_at"])
+        if "removed_name" not in blob["changes"][0]:
+            return None
+    except (json.JSONDecodeError, OSError, LookupError, TypeError, ValueError):
+        return None
+    if not any_age and datetime.now(timezone.utc) - fetched > timedelta(hours=TICKERS_TTL_HOURS):
+        return None
+    return blob
+
+
+def save_changes(changes: list[dict], dropped: int = 0) -> dict:
+    CACHE_DIR.mkdir(exist_ok=True)
+    blob = {
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+        "changes": changes,
+        "dropped": dropped,
+    }
+    text = json.dumps(blob)
+    atomic_write(SP500_CHANGES_JSON, lambda p: p.write_text(text))
+    return blob
+
+
 # ---------- prices ----------
 
 def _load_meta() -> dict | None:
@@ -181,23 +218,35 @@ def atomic_write(dest: Path, write: Callable[[Path], None]) -> None:
 _atomic_write = atomic_write
 
 
-def _save(prices: pd.DataFrame, lag_checked: dict[str, str] | None = None) -> None:
-    """Write the frame and its meta. ``lag_checked`` replaces the stored map of
-    when each lagging ticker was last re-requested; ``None`` keeps the one on
-    disk, so a save on any other path does not reset the retry throttle."""
+_NOTES = ("lag_checked", "no_data", "short_head")
+
+
+def _save(prices: pd.DataFrame, fetched_at: str | None = None,
+          **notes: dict[str, str]) -> None:
+    """Write the frame and its meta. Each per-ticker note replaces the stored
+    map, and one that is not passed keeps the map on disk, so a save on any other
+    path does not reset it. ``fetched_at`` keeps an older stamp, for a save that
+    did not refresh the frame's tail.
+
+    ``lag_checked``  when a lagging ticker was last re-requested.
+    ``no_data``      when to ask again for an optional ticker Yahoo left out.
+    ``short_head``   the first covered date of a ticker that starts after the
+                     frame does, because a longer request did not include it.
+    """
     CACHE_DIR.mkdir(exist_ok=True)
     prices = prices.sort_index()
-    if lag_checked is None:
-        lag_checked = (_load_meta() or {}).get("lag_checked") or {}
+    stored = _load_meta() or {}
     atomic_write(PRICES_PARQUET, prices.to_parquet)
     blob = {
         "start": prices.index.min().strftime("%Y-%m-%d"),
         "end": prices.index.max().strftime("%Y-%m-%d"),
         "tickers": sorted(prices.columns.tolist()),
-        "fetched_at": datetime.now(timezone.utc).isoformat(),
+        "fetched_at": fetched_at or datetime.now(timezone.utc).isoformat(),
     }
-    if lag_checked:
-        blob["lag_checked"] = lag_checked
+    for name in _NOTES:
+        note = notes.get(name, stored.get(name))
+        if note:
+            blob[name] = note
     meta = json.dumps(blob)
     atomic_write(PRICES_META, lambda p: p.write_text(meta))
 
@@ -220,7 +269,8 @@ def lagging_tickers(prices: pd.DataFrame, tickers=None,
 
 
 def clear() -> None:
-    for p in (PRICES_PARQUET, PRICES_META, TICKERS_JSON, SP500_META_JSON):
+    for p in (PRICES_PARQUET, PRICES_META, TICKERS_JSON, SP500_META_JSON,
+              SP500_CHANGES_JSON):
         if p.exists():
             p.unlink()
 
@@ -305,11 +355,14 @@ def get_prices_cached(
     end: str,
     fetcher: Callable[[list[str], str, str], pd.DataFrame],
     on_status: Callable[[str], None] | None = None,
+    optional: bool = False,
 ) -> pd.DataFrame:
     """Return prices for `tickers` over `[start, end]`, downloading only the
     delta vs. what's already on disk.
 
     `fetcher(tickers, start, end) -> DataFrame` is the actual network call.
+    `optional` is for tickers Yahoo may not have, such as delisted ones: a failed
+    fetch leaves them out, and one without data is not requested again for days.
     Calls run one at a time: see `_FETCH_LOCK`.
     """
     def status(msg: str) -> None:
@@ -320,7 +373,7 @@ def get_prices_cached(
         status("Waiting for another price request to finish")
         _FETCH_LOCK.acquire()
     try:
-        return _get_prices_locked(tickers, start, end, fetcher, status)
+        return _get_prices_locked(tickers, start, end, fetcher, status, optional)
     finally:
         _FETCH_LOCK.release()
 
@@ -331,6 +384,7 @@ def _get_prices_locked(
     end: str,
     fetcher: Callable[[list[str], str, str], pd.DataFrame],
     status: Callable[[str], None],
+    optional: bool = False,
 ) -> pd.DataFrame:
     fetcher = _settled(fetcher)
     requested = pd.Timestamp(start), pd.Timestamp(end)
@@ -340,6 +394,8 @@ def _get_prices_locked(
     if meta is None:
         status(f"Cache miss — downloading {len(tickers)} tickers from {start} to {end}")
         prices = fetcher(tickers, start, end)
+        if optional and prices.empty:
+            return prices
         _save(prices)
         return _slice(prices, *requested, tickers)
 
@@ -354,7 +410,7 @@ def _get_prices_locked(
         status(f"Cache unreadable ({exc}); re-downloading {len(tickers)} tickers "
                f"from {start} to {end}")
         prices = fetcher(tickers, start, end)
-        _save(prices)
+        _save(prices, short_head={})
         return _slice(prices, *requested, tickers)
 
     cached_start = pd.Timestamp(meta["start"])
@@ -362,20 +418,33 @@ def _get_prices_locked(
     cached_tickers = set(meta["tickers"])
     cached_age = datetime.now(timezone.utc) - datetime.fromisoformat(meta["fetched_at"])
     cache_is_fresh = cached_age < timedelta(hours=TAIL_FRESH_HOURS)
+    now = datetime.now(timezone.utc)
+    no_data = {t: ts for t, ts in (meta.get("no_data") or {}).items()
+               if datetime.fromisoformat(ts) > now}
+    short_head = dict(meta.get("short_head") or {})
 
     fetches: list[tuple[list[str], str, str]] = []
 
     # 1. Missing tickers across the whole requested range
     missing_tickers = sorted(requested_set - cached_tickers)
+    if optional:
+        missing_tickers = [t for t in missing_tickers if t not in no_data]
     if missing_tickers:
         full_start = min(requested[0], cached_start)
         full_end = max(requested[1], cached_end)
         fetches.append((missing_tickers, _d(full_start), _d(full_end)))
 
-    # 2. Range extends earlier
+    # 2. Range extends earlier. The frame's start says nothing about a ticker that
+    #    an earlier extension did not include, so each one carries its own. A
+    #    window that opens on a weekend has nothing to fetch before Monday.
     known_tickers = sorted(requested_set & cached_tickers)
-    if requested[0] < cached_start and known_tickers:
-        fetches.append((known_tickers, _d(requested[0]), _d(cached_start - timedelta(days=1))))
+    by_head: dict[pd.Timestamp, list[str]] = {}
+    for t in known_tickers:
+        head = pd.Timestamp(short_head.get(t, meta["start"]))
+        if len(pd.bdate_range(requested[0], head - timedelta(days=1))):
+            by_head.setdefault(head, []).append(t)
+    for head, group in sorted(by_head.items()):
+        fetches.append((group, _d(requested[0]), _d(head - timedelta(days=1))))
 
     # 3. Range extends later, OR tail refetch window — both skipped while cache is fresh.
     #    Both re-pull the cached tail, so a last bar that Yahoo revised (or one
@@ -388,8 +457,29 @@ def _get_prices_locked(
     merged = cached
     for f_tickers, f_start, f_end in fetches:
         status(f"Fetching {len(f_tickers)} ticker(s), {f_start} to {f_end}")
-        delta = fetcher(f_tickers, f_start, f_end)
+        try:
+            delta = fetcher(f_tickers, f_start, f_end)
+        except Exception as exc:
+            if not optional:
+                raise
+            status(f"Fetch failed ({exc}); continuing without those tickers")
+            delta = pd.DataFrame()
+            by_head = {h: g for h, g in by_head.items() if g is not f_tickers}
         merged = _merge(merged, delta)
+        if optional and f_tickers is missing_tickers:
+            wait = (timedelta(hours=NO_DATA_RETRY_HOURS_EMPTY) if delta.empty
+                    else timedelta(days=NO_DATA_RETRY_DAYS))
+            no_data.update({t: (now + wait).isoformat()
+                            for t in f_tickers if t not in delta.columns})
+
+    if merged.index.min() < cached_start:
+        for t in cached_tickers - requested_set:
+            short_head.setdefault(t, meta["start"])
+    for t in (t for group in by_head.values() for t in group):
+        if requested[0] <= merged.index.min():
+            short_head.pop(t, None)
+        else:
+            short_head[t] = _d(requested[0])
 
     # 4. Tail holes. Range-based deltas cannot see a ticker that stopped short of
     #    the frame's end, so check the data itself, after the fetches above: Yahoo
@@ -397,7 +487,6 @@ def _get_prices_locked(
     #    fetch that did not include a ticker (the benchmark, say) makes the hole.
     #    No tolerance here: the freshness window would hide a short lag for hours.
     #    Throttled per ticker so a dead name is not re-requested on every call.
-    now = datetime.now(timezone.utc)
     lag_checked: dict[str, str] = {}
     for t, ts in (meta.get("lag_checked") or {}).items():
         try:
@@ -463,12 +552,10 @@ def _get_prices_locked(
     # stitch across their old/new adjustment basis; a split in the fetched gap
     # shows up as a jump at the seam between cached and freshly-pulled data.
     # Boundary = last old-basis date on one side, first fresh-basis date on the
-    # other. Extend-earlier prepends fresh bars *before* cached_start, so its
-    # seam sits just below cached_start; extend-later / tail replace everything
-    # after tail_cutoff.
-    boundaries = set()
-    if requested[0] < cached_start:
-        boundaries.add(cached_start - timedelta(days=1))
+    # other. Extend-earlier prepends fresh bars *before* a ticker's covered start,
+    # so its seam sits just below that date; extend-later / tail replace
+    # everything after tail_cutoff.
+    boundaries = {head - timedelta(days=1) for head in by_head}
     if not cache_is_fresh:
         boundaries.add(tail_cutoff)
     # A gap fill appends fresh-basis bars after each lagging ticker's last
@@ -479,7 +566,8 @@ def _get_prices_locked(
         boundaries=boundaries,
     )
 
-    _save(merged, lag_checked=lag_checked)
+    _save(merged, fetched_at=meta["fetched_at"] if optional else None,
+          lag_checked=lag_checked, no_data=no_data, short_head=short_head)
     return _slice(merged, *requested, tickers)
 
 
@@ -490,6 +578,8 @@ def _d(ts: pd.Timestamp) -> str:
 def _merge(base: pd.DataFrame, delta: pd.DataFrame) -> pd.DataFrame:
     """Combine two price frames; delta wins on overlapping (date, ticker) cells.
     Aligns on the union of indices and columns automatically."""
+    if delta.empty:
+        return base
     return delta.combine_first(base).sort_index()
 
 
@@ -522,7 +612,7 @@ def _detect_split_artifacts(prices: pd.DataFrame, tickers, boundaries=None) -> l
         s = prices[tk].dropna()
         if len(s) < 2:
             continue
-        if boundaries:
+        if boundaries is not None:
             hit = False
             for b in boundaries:
                 before = s[s.index <= b]

@@ -54,6 +54,9 @@ class BacktestParams(BaseModel):
     # way: it is pure diagnostics over data already in hand.
     regimeMode: Literal["off", "cash", "benchmark"] = "off"
     regimeMaDays: int = Field(200, ge=20, le=400)
+    # Rank each past month on the index members of that month only. False
+    # reproduces the current-members run exactly (I2).
+    pointInTime: bool = True
     runId: Optional[str] = None
 
 
@@ -263,6 +266,125 @@ def _drawdown(returns: pd.Series) -> list:
     return _safe_floats(dd)
 
 
+# Universes whose past members can be reconstructed.
+PIT_UNIVERSES = ("sp500",)
+PIT_SOURCE = "Wikipedia, Historical components of the S&P 500"
+# Wikipedia lists about 20 changes a year from 2011 on, close to the real index
+# turnover, and far fewer before 2010.
+PIT_RELIABLE_FROM = "2010-01"
+
+
+def _former_members(wanted: List[str], constituents: pd.DataFrame,
+                    monthly: pd.DataFrame, snapshots: dict, changes: List[dict],
+                    start: str, end: str, on_status) -> pd.DataFrame:
+    """Monthly returns of the former members whose prices can be used. Empty on
+    any failure: the run then ranks today's names only, and the payload says how
+    many members have no prices."""
+    none = pd.DataFrame(index=monthly.index)
+    if not wanted:
+        return none
+    on_status(f"Point-in-time: looking up prices for {len(wanted)} former members")
+    try:
+        prices = data.get_prices(wanted, start, end, on_status=on_status, optional=True)
+    except Exception as exc:
+        on_status(f"Prices for former members unavailable ({exc})")
+        return none
+    if prices.empty:
+        return none
+    prices = prices.reindex(constituents.index)
+    mask = analysis.membership_mask(monthly.index, prices.columns, snapshots)
+    kept = analysis.former_member_columns(prices, mask, changes)
+    if not kept:
+        return none
+    return data.to_monthly_returns(prices[kept]).reindex(monthly.index)
+
+
+def _point_in_time(params: BacktestParams, tickers: List[str], meta: dict,
+                   constituents: pd.DataFrame, monthly: pd.DataFrame,
+                   start: str, end: str, on_status,
+                   ) -> Tuple[pd.DataFrame, Optional[pd.DataFrame], dict]:
+    """Monthly returns to rank, the membership mask, and the MEMBERSHIP payload.
+
+    With a mask, the returns also carry former members, which the mask makes
+    rankable only in the months they belonged. The mask is None on any run that
+    ranks today's members, and ``available`` is then False, so the UI cannot
+    label such a run as point-in-time."""
+    info: dict = {
+        "requested": params.pointInTime,
+        "supported": params.universe in PIT_UNIVERSES,
+        "available": False,
+        "reason": None,
+    }
+    if not params.pointInTime:
+        info["reason"] = "not requested"
+        return monthly, None, info
+    if not info["supported"]:
+        info["reason"] = f"past members are not known for {params.universe!r}"
+        return monthly, None, info
+    try:
+        blob = data.get_sp500_changes()
+        changes = blob["changes"]
+        snapshots = analysis.membership_snapshots(
+            tickers, changes, monthly.index,
+            date_added={t: m.get("date_added") for t, m in meta.items()})
+    except Exception as exc:
+        info["reason"] = f"the index-change table is unavailable ({exc})"
+        on_status(f"Point-in-time members unavailable ({exc}); ranked on today's members.")
+        return monthly, None, info
+
+    today = set(tickers)
+    wanted = sorted(set().union(*snapshots.values()) - today - {params.benchmark})
+    former = _former_members(wanted, constituents, monthly, snapshots, changes,
+                             start, end, on_status)
+    ranked = monthly.join(former)
+    mask = analysis.membership_mask(ranked.index, ranked.columns, snapshots)
+    signal = analysis.momentum_signal(
+        ranked, params.rankLookback, params.skipMonths, membership=mask)
+    cover = analysis.membership_coverage(
+        mask, ranked, signal, params.topN,
+        warmup=params.rankLookback - 1 + params.skipMonths)
+    at_start = snapshots[monthly.index[0]]
+    reliable = cover["first_month"] >= PIT_RELIABLE_FROM
+    warnings: list[str] = []
+    if not reliable:
+        warnings.append(
+            f"The window starts in {cover['first_month']}. The change table is thin "
+            f"before {PIT_RELIABLE_FROM}, so early months keep some later joiners.")
+    thin = cover["months_below_top_n"]
+    if thin:
+        shown = ", ".join(thin[:6]) + ("…" if len(thin) > 6 else "")
+        warnings.append(f"Formation months excluded from ranking, fewer than "
+                        f"{params.topN} members with prices: {shown}")
+    if wanted and former.empty:
+        warnings.append("No prices for former members could be loaded.")
+    if blob.get("stale"):
+        warnings.append(f"The index-change table could not be refreshed, so this run uses "
+                        f"the copy from {blob['fetched_at'][:10]}.")
+    if blob.get("dropped"):
+        warnings.append(f"{blob['dropped']} index changes had no readable date and were skipped.")
+    for w in warnings:
+        on_status(w)
+    info.update({
+        "available": True,
+        "source": PIT_SOURCE,
+        "fetched_at": blob["fetched_at"],
+        "n_changes": len(changes),
+        "earliest_change": changes[-1]["date"],
+        "reliable_from": PIT_RELIABLE_FROM,
+        "window_start": cover["first_month"],
+        "window_start_reliable": reliable,
+        "members_at_window_start": cover["members_first_month"],
+        "stripped_at_window_start": len(today & set(monthly.columns) - at_start),
+        "min_members": cover["min_members"],
+        "months_below_top_n": thin,
+        "former_members": len(former.columns),
+        "former_members_without_prices": len(wanted) - len(former.columns),
+        "absent_historic_members": len(at_start) - cover["members_first_month"],
+        "warnings": warnings,
+    })
+    return ranked, mask, info
+
+
 @app.post("/api/backtest")
 def run_backtest(params: BacktestParams) -> dict:
     try:
@@ -338,11 +460,23 @@ def _run_backtest(params: BacktestParams) -> dict:
                 + ("…" if len(late_starters) == 6 else "")
             )
 
+    monthly, membership, membership_info = _point_in_time(
+        params, universe_tickers, universe_meta, constituents, monthly,
+        start_str, end_str, on_status)
+
     # ---- Event study ----
     events = analysis.event_study(
         monthly, top_n=params.topN, rank_lookback=params.rankLookback, horizon=params.horizon,
         skip_months=params.skipMonths, benchmark_monthly=benchmark_monthly,
+        membership=membership,
     )
+    if events.empty:
+        raise HTTPException(
+            status_code=400,
+            detail=(f"No month has {params.topN} rankable names and "
+                    f"{params.horizon} months after it. Try a longer lookback, a "
+                    f"shorter event horizon or a smaller topN."),
+        )
     summary = analysis.event_study_summary(events, benchmark_monthly)
 
     # ---- Strategy backtests ----
@@ -352,7 +486,8 @@ def _run_backtest(params: BacktestParams) -> dict:
     detail: dict[int, pd.DataFrame] = {}
     strategy_returns: dict[int, pd.Series] = {}
     gross_returns: dict[int, pd.Series] = {}
-    signal = analysis.momentum_signal(monthly, params.rankLookback, params.skipMonths)
+    signal = analysis.momentum_signal(monthly, params.rankLookback, params.skipMonths,
+                                      membership=membership)
     for h in params.holds:
         d = analysis.momentum_backtest_detail(
             monthly, top_n=params.topN, hold_period=h, rank_lookback=params.rankLookback,
@@ -481,7 +616,7 @@ def _run_backtest(params: BacktestParams) -> dict:
 
     cohorts = analysis.recent_picks(
         monthly, top_n=params.topN, rank_lookback=params.rankLookback, n_cohorts=6,
-        skip_months=params.skipMonths,
+        skip_months=params.skipMonths, membership=membership,
     )
     # The newest cohort's forward month may still be in progress — its
     # return_pct/pick_returns are then month-to-date, so flag it for the UI.
@@ -559,7 +694,9 @@ def _run_backtest(params: BacktestParams) -> dict:
             }
 
     # ---- Cohort group breakdown (sector or country/region per universe) ----
-    sector_map = {t: m.get("sector", "") for t, m in universe_meta.items()}
+    sector_map = {t: "Former member" for t in monthly.columns
+                  if t not in constituents.columns}
+    sector_map.update({t: m.get("sector", "") for t, m in universe_meta.items()})
     cohort_groups = analysis.cohort_sector_breakdown(
         monthly,
         top_n=params.topN,
@@ -567,6 +704,7 @@ def _run_backtest(params: BacktestParams) -> dict:
         sector_map=sector_map,
         n_cohorts=12,
         skip_months=params.skipMonths,
+        membership=membership,
     )
 
     # Attach group labels to recent picks for ETF-universe chips.
@@ -582,7 +720,7 @@ def _run_backtest(params: BacktestParams) -> dict:
     rebalance = analysis.live_rebalance(
         constituents, monthly, top_n=params.topN,
         rank_lookback=params.rankLookback, n_months=13,
-        skip_months=params.skipMonths,
+        skip_months=params.skipMonths, membership=membership,
     )
     for r in rebalance:
         tickers_in_row = set(r["buys"]) | set(r["sells"]) | set(r["holds"])
@@ -640,6 +778,7 @@ def _run_backtest(params: BacktestParams) -> dict:
         "YEARLY_RETURNS": yearly_returns_out,
         "ROLLING_SHARPE": rolling_sharpe_out,
         "REGIME": regime,
+        "MEMBERSHIP": membership_info,
         "COHORT_GROUPS": cohort_groups,
         "RECENT_COHORTS": cohorts,
         "REBALANCE": rebalance,
@@ -782,6 +921,7 @@ def universe_info() -> dict:
             "horizon": {"min": 1, "max": 24},
         },
         "universes": {},
+        "features": {"pointInTime": list(PIT_UNIVERSES)},
     }
     for key in ("sp500", "global_etfs", "us_sector_etfs"):
         try:

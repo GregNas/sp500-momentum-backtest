@@ -722,6 +722,7 @@ const PARAM_HELP = {
   costBps: 'Trading cost in basis points charged on each side of a trade, so replacing the whole book costs twice this. Returns are shown net of it. Set 0 to see gross. Note ETF universes also carry expense-ratio drag that no bps figure captures.',
   regimeMode: 'Experiment: sit out the month after the benchmark closes below its moving average, holding cash or the benchmark instead. On this history it gave up a lot of return without reliably improving drawdown, so the banner above the trade list is the useful part. Compare the curves yourself rather than trusting the label. The state is always shown; this only adds the filtered series.',
   regimeMaDays: 'Length of the benchmark moving average, in trading bars, that defines the risk-on and risk-off state. 200 is the convention. Longer values invite curve-fitting, so the banner reports its sample size.',
+  pointInTime: 'Rank each past month only on the companies that were in the S&P 500 in that month, from Wikipedia\'s list of index changes. Turn it off and every month ranks today\'s list, so a company that joined later because it had already soared counts as an early pick. Companies that have since left the index count in the months they belonged, when Yahoo still has their prices. The first run downloads those.',
   horizon: 'How many months forward the event study tracks each cohort after selection.',
   benchmark: 'Ticker the strategy is measured against.',
   riskFree: 'Annual risk-free rate (%) subtracted from returns when computing the Sharpe ratio.',
@@ -837,6 +838,68 @@ function NumField({ id, label, value, min, max, help, onChange,
       )}
     </div>
   );
+}
+
+// Checkbox with the same label and help layout as NumField.
+function ToggleField({ id, label, help, value, onChange, theme, labelStyle, wrapStyle }) {
+  return (
+    <div style={{ ...wrapStyle, display: 'flex', alignItems: 'center', gap: 6 }}>
+      <input id={id} type="checkbox" checked={!!value}
+             onChange={e => onChange(e.target.checked)}
+             style={{ margin: 0, cursor: 'pointer' }} />
+      <label htmlFor={id} style={{ ...labelStyle, marginBottom: 0, cursor: 'pointer' }}>
+        {label}
+      </label>
+      <HelpTip help={help} theme={theme} />
+    </div>
+  );
+}
+
+function supportsPointInTime(universesInfo, universeKey) {
+  const keys = universesInfo?.features?.pointInTime || ['sp500'];
+  return keys.includes(universeKey || 'sp500');
+}
+
+// Says which members the displayed run ranked on. Reads the response, never the
+// sidebar, so a toggle flipped after the run cannot relabel it.
+function MembershipBadge({ membership: m }) {
+  if (!m || !m.requested || !m.supported) return null;
+  const ok = m.available;
+  return (
+    <span title={ok
+            ? `Ranked on each month's own index members. ${m.stripped_at_window_start} later joiners excluded at ${m.window_start}.`
+            : `Ranked on today's members: ${m.reason}`}
+          style={{
+            display: 'inline-block', padding: '1px 6px', borderRadius: 4,
+            fontSize: 10, fontWeight: 600, letterSpacing: '0.02em',
+            fontFamily: 'JetBrains Mono, monospace', whiteSpace: 'nowrap',
+            color: ok ? '#047857' : '#b45309',
+            background: ok ? '#ecfdf5' : '#fffbeb',
+            border: `1px solid ${ok ? '#a7f3d0' : '#fcd34d'}`,
+          }}>
+      {ok ? 'point-in-time' : 'point-in-time unavailable'}
+    </span>
+  );
+}
+
+function MembershipCaveat({ membership: m }) {
+  if (m && m.available) {
+    return (<>
+      <strong>Survivorship bias is partly removed.</strong> {m.stripped_at_window_start} of
+      today's names had not joined the index at the start of this window ({m.window_start}), and
+      each month ranks only the members it had, including {m.former_members} that have since
+      left. {m.absent_historic_members} of the members at the start have no usable prices, both
+      failures and takeovers, so the result is still approximate.{m.warnings.length > 0 ? ` ${m.warnings.join(' ')}` : ''}
+    </>);
+  }
+  return (<>
+    <strong>Survivorship bias.</strong> Every month ranks today's S&P 500, so a company that
+    joined later because it had already soared counts as an early pick, and names that fell out
+    are absent. The effect grows with the lookback and with the ranking window.{' '}
+    {m && m.requested && m.supported
+      ? `Point-in-time members were requested, but ${m.reason}.`
+      : 'Turn on Point-in-time in the sidebar to see how much of the result is left.'}
+  </>);
 }
 
 // ============================================================
@@ -2751,7 +2814,8 @@ function BuildInfo({ theme, accent, headingFont }) {
 Object.assign(window, {
   EquityCurveChart, EventStudyChart, DrawdownChart, MonthlyHeatmap, Sparkline,
   TopPerformersPanel, RollingSharpeChart, UnderwaterChart, SectorBarChart,
-  PARAM_HELP, HelpTip, NumField, paramIssues, maxTopNFor, useViewport,
+  PARAM_HELP, HelpTip, NumField, ToggleField, paramIssues,
+  supportsPointInTime, MembershipBadge, MembershipCaveat, maxTopNFor, useViewport,
   RebalancePanel, EarningsBreakdown, BuildInfo, WhatsNewModal, RegimeBanner,
   LedgerPanel, useLedgerRecorder, LedgerNudge,
 });

@@ -122,6 +122,14 @@ function V1Sidebar({ params, setParam, onRun, running, elapsed, cacheInfo, cache
                   theme={v1Theme} labelStyle={labelStyle} inputStyle={inputBase}
                   wrapStyle={{ marginBottom: 12 }} />
 
+        {supportsPointInTime(universes, params.universe) && (
+          <ToggleField id="v1-pit" label="Point-in-time" value={params.pointInTime}
+                       help={PARAM_HELP.pointInTime}
+                       onChange={v => setParam('pointInTime', v)}
+                       theme={v1Theme} labelStyle={labelStyle}
+                       wrapStyle={{ marginBottom: 12 }} />
+        )}
+
         <NumField id="v1-cost" label="Cost (bps / side)" value={params.costBps}
                   min={0} max={100} help={PARAM_HELP.costBps}
                   onChange={v => setParam('costBps', v)}
@@ -628,7 +636,11 @@ function V1Dashboard({ params, ranParams, setParam, data, status, running, error
             }}>
               <div style={{ display: 'flex', justifyContent: 'space-between',
                              alignItems: 'baseline', marginBottom: 12 }}>
-                <div style={{ fontSize: 13, fontWeight: 600 }}>Performance</div>
+                <div style={{ fontSize: 13, fontWeight: 600, display: 'flex',
+                               alignItems: 'baseline', gap: 8 }}>
+                  Performance
+                  <MembershipBadge membership={data.MEMBERSHIP} />
+                </div>
                 <div style={{ fontSize: 10.5, color: v1Theme.muted,
                                fontFamily: 'JetBrains Mono, monospace' }}>
                   {data.COST_BPS > 0
@@ -750,8 +762,10 @@ function V1Dashboard({ params, ranParams, setParam, data, status, running, error
             </svg>
             <div style={{ fontSize: 12, color: '#78350f', lineHeight: 1.6 }}>
               <span style={{ fontWeight: 600 }}>Read before trusting these numbers.</span>{' '}
-              Survivorship bias — uses the <em>current</em> S&P 500 list, so failed names from earlier years are absent. Effect grows with longer lookbacks.
-              Look-ahead is clean (ranking on month-end, forward returns start next month).
+              {(data.UNIVERSE_KEY || 'sp500') === 'sp500' && (
+                <><MembershipCaveat membership={data.MEMBERSHIP} />{' '}</>
+              )}
+              Look-ahead is clean (ranking on month-end, forward returns start next month).{' '}
               {data.COST_BPS > 0
                 ? `Trading cost of ${data.COST_BPS} bps per side is charged on turnover; taxes and slippage are not.`
                 : 'Ignores costs, taxes, slippage.'}

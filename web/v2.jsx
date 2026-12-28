@@ -142,6 +142,13 @@ function V2Sidebar({ params, setParam, onRun, running, elapsed, cacheInfo, cache
                 onChange={v => setParam('skipMonths', v)}
                 theme={v2Theme} labelStyle={labelStyle} inputStyle={inputBase} />
 
+      {supportsPointInTime(universes, params.universe) && (
+        <ToggleField id="v2-pit" label="Point-in-time" value={params.pointInTime}
+                     help={PARAM_HELP.pointInTime}
+                     onChange={v => setParam('pointInTime', v)}
+                     theme={v2Theme} labelStyle={labelStyle} />
+      )}
+
       <NumField id="v2-cost" label="Cost (bps / side)" value={params.costBps}
                 min={0} max={100} help={PARAM_HELP.costBps}
                 onChange={v => setParam('costBps', v)}
@@ -635,8 +642,10 @@ function V2Dashboard({ params, ranParams, setParam, data, status, running, error
                 flex: isNarrow ? '1 1 200px' : 'none',
               }}>
                 <div style={{ fontSize: 10, color: v2Theme.muted, letterSpacing: '0.06em',
-                               textTransform: 'uppercase', fontWeight: 600 }}>
+                               textTransform: 'uppercase', fontWeight: 600,
+                               display: 'flex', justifyContent: 'space-between' }}>
                   All sleeves
+                  <MembershipBadge membership={data.MEMBERSHIP} />
                 </div>
                 <table style={{ width: '100%', fontSize: 11,
                                 fontFamily: 'JetBrains Mono, monospace',
@@ -961,14 +970,13 @@ function V2Dashboard({ params, ranParams, setParam, data, status, running, error
             </div>
             <div style={{ fontSize: 12, color: v2Theme.text, lineHeight: 1.7 }}>
               {params.universe === 'sp500' && (<>
-                <strong>Survivorship bias.</strong> Universe is the <em>current</em> S&P 500.
-                Names that fell out are silently absent — making the strategy look better the
-                further back the window goes.{' '}
+                <MembershipCaveat membership={data.MEMBERSHIP} />{' '}
                 <strong>Look-ahead is clean</strong> (rank on month-end close, hold starts next month).{' '}
                 {data.COST_BPS > 0
                   ? <><strong>Trading cost of {data.COST_BPS} bps per side</strong> is charged on turnover; slippage and taxes are not.</>
                   : <><strong>No costs modelled</strong> — no transaction fees, slippage, or taxes.</>}
-                {' '}Equal-weight, no risk constraints. Treat results as an upper bound, not what you'd actually clear.
+                {' '}Equal-weight, no risk constraints.
+                {!data.MEMBERSHIP?.available && " Treat results as an upper bound, not what you'd actually clear."}
               </>)}
               {params.universe === 'global_etfs' && (<>
                 <strong>USD-denominated, US-listed ETFs only</strong> — embedded FX exposure varies by fund.

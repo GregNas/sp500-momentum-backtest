@@ -98,16 +98,28 @@ def _ensure_ssl_trust() -> None:
 _ensure_ssl_trust()
 
 
+_SP500_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
+# The change table lived on the list page until it moved here in 2026. Both are
+# tried, so a move back does not break the mask.
+_SP500_CHANGES_URLS = (
+    "https://en.wikipedia.org/wiki/Historical_components_of_the_S%26P_500",
+    _SP500_URL,
+)
+
+
+def _fetch_tables(url: str) -> list[pd.DataFrame]:
+    resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+    resp.raise_for_status()
+    return pd.read_html(StringIO(resp.text))
+
+
 def get_sp500_tickers() -> list[str]:
     """Current S&P 500 tickers from Wikipedia. Cached on disk with 24h TTL."""
     cached = cache.load_tickers()
     if cached is not None:
         return cached
 
-    url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
-    resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
-    resp.raise_for_status()
-    table = pd.read_html(StringIO(resp.text))[0]
+    table = _fetch_tables(_SP500_URL)[0]
     tickers = table["Symbol"].astype(str).tolist()
     # Yahoo uses '-' where Wikipedia uses '.' (e.g. BRK.B -> BRK-B)
     tickers = [t.replace(".", "-") for t in tickers]
@@ -115,19 +127,31 @@ def get_sp500_tickers() -> list[str]:
     return tickers
 
 
-def get_sp500_metadata() -> dict[str, dict]:
-    """Per-ticker company name and GICS sector from Wikipedia. 24h disk cache.
+def _iso_date(cell) -> str | None:
+    when = pd.to_datetime(cell, errors="coerce")
+    return None if pd.isna(when) else when.strftime("%Y-%m-%d")
 
-    Returns: {"AAPL": {"name": "Apple Inc.", "sector": "Information Technology"}, ...}
+
+def get_sp500_metadata() -> dict[str, dict]:
+    """Per-ticker name, GICS sector and sub-industry, and the date the company
+    joined the index, from Wikipedia. 24h disk cache.
+
+    Returns: {"AAPL": {"name": "Apple Inc.", "sector": "Information Technology",
+    "sub_industry": "Technology Hardware, Storage & Peripherals",
+    "date_added": "1982-11-30"}, ...}
     """
     cached = cache.load_metadata()
-    if cached is not None:
+    # A file written before sub_industry and date_added existed is refetched, and
+    # still served when the page cannot be reached.
+    if cached and all("date_added" in m for m in cached.values()):
         return cached
 
-    url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
-    resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
-    resp.raise_for_status()
-    table = pd.read_html(StringIO(resp.text))[0]
+    try:
+        table = _fetch_tables(_SP500_URL)[0]
+    except Exception:
+        if cached:
+            return cached
+        raise
 
     metadata: dict[str, dict] = {}
     for _, row in table.iterrows():
@@ -135,9 +159,81 @@ def get_sp500_metadata() -> dict[str, dict]:
         metadata[symbol] = {
             "name": str(row.get("Security", "")),
             "sector": str(row.get("GICS Sector", "")),
+            "sub_industry": str(row.get("GICS Sub-Industry", "")),
+            "date_added": _iso_date(row.get("Date added")),
         }
     cache.save_metadata(metadata)
     return metadata
+
+
+_ADDED = ("Added", "Ticker")
+_REMOVED = ("Removed", "Ticker")
+
+
+def _change_ticker(cell) -> str | None:
+    if pd.isna(cell):
+        return None
+    text = str(cell).strip().replace(".", "-")
+    return None if text in ("", "-", "—", "nan") else text
+
+
+def _normalize_changes_table(table: pd.DataFrame) -> tuple[list[dict], int]:
+    """Wikipedia's "Selected changes" table as newest-first
+    ``{date, added, removed, removed_name, reason}`` rows, plus how many rows had
+    no readable date. The date column's label differs between index pages, so it is taken as
+    the first column that is not part of Added or Removed."""
+    date_col = next(c for c in table.columns if c[0] not in ("Added", "Removed"))
+    name_col = ("Removed", "Security")
+    reason_col = next((c for c in table.columns if str(c[0]).startswith("Reason")), None)
+    dates = pd.to_datetime(table[date_col], errors="coerce", format="mixed")
+    rows: list[dict] = []
+    dropped = 0
+    for i, when in enumerate(dates):
+        added = _change_ticker(table[_ADDED].iloc[i])
+        removed = _change_ticker(table[_REMOVED].iloc[i])
+        if added is None and removed is None:
+            continue
+        if pd.isna(when):
+            dropped += 1
+            continue
+        reason = "" if reason_col is None else table[reason_col].iloc[i]
+        name = table[name_col].iloc[i] if name_col in table.columns else ""
+        rows.append({
+            "date": when.strftime("%Y-%m-%d"),
+            "added": added,
+            "removed": removed,
+            "removed_name": "" if pd.isna(name) else str(name),
+            "reason": "" if pd.isna(reason) else str(reason),
+        })
+    rows.sort(key=lambda r: r["date"], reverse=True)
+    return rows, dropped
+
+
+def get_sp500_changes() -> dict:
+    """``{fetched_at, changes, dropped}``: the S&P 500 index changes Wikipedia
+    lists, newest first. 24h disk cache. When no page can be read or none carries
+    the table, an older copy is served with ``stale: True``. Raises when there is
+    none; the caller decides the fallback."""
+    cached = cache.load_changes()
+    if cached is not None:
+        return cached
+    error: Exception = ValueError("no index-change table on the S&P 500 pages")
+    for url in _SP500_CHANGES_URLS:
+        try:
+            tables = _fetch_tables(url)
+        except Exception as exc:
+            error = exc
+            continue
+        for table in tables:
+            if (isinstance(table.columns, pd.MultiIndex)
+                    and _ADDED in table.columns and _REMOVED in table.columns):
+                changes, dropped = _normalize_changes_table(table)
+                if changes:
+                    return cache.save_changes(changes, dropped)
+    old = cache.load_changes(any_age=True)
+    if old is not None:
+        return {**old, "stale": True}
+    raise error
 
 
 def _fetch_prices(tickers: list[str], start: str, end: str) -> pd.DataFrame:
@@ -164,13 +260,16 @@ def get_prices(
     start: str,
     end: str,
     on_status: Callable[[str], None] | None = None,
+    optional: bool = False,
 ) -> pd.DataFrame:
     """Cache-aware price fetcher. Returns DataFrame[date, ticker] of adjusted closes.
+    ``optional`` is for tickers Yahoo may not have; see :func:`cache.get_prices_cached`.
 
     `on_status(msg)` is called with progress strings ("cache hit", "fetching delta...")
     so the UI can surface them.
     """
-    return cache.get_prices_cached(tickers, start, end, _fetch_prices, on_status=on_status)
+    return cache.get_prices_cached(tickers, start, end, _fetch_prices, on_status=on_status,
+                                   optional=optional)
 
 
 def get_universe(name: str) -> tuple[list[str], dict[str, dict]]:

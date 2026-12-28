@@ -98,12 +98,24 @@ See `PLAN.md` for the original design rationale.
 
 ## Caveats (carried from the original script)
 
-- Survivorship bias — uses the *current* S&P 500 list; effect grows with
-  longer lookbacks.
+- Survivorship bias: S&P 500 runs rank each month only on the companies that
+  were in the index then (**Point-in-time**, on by default). Turn it off in the
+  sidebar, or send `pointInTime: false`, to rank every month on the *current*
+  list. That inflates returns a lot. The setting uses the change table and the
+  "Date added" column on Wikipedia, cached for 24 h in
+  `cache/sp500_changes.json`. If the table cannot be refreshed, the run uses the
+  old copy and shows its date. With no copy at all, it falls back to today's list
+  and says so. ETF universes have no change table and always use today's list.
+- Point-in-time runs also rank companies that have since left the index, when
+  Yahoo still has their prices. The first run downloads those (about 12 s for 5
+  years). About 40 of the 504 members of late 2021 have no usable prices, both
+  failures and takeovers, so the result stays approximate. **Clear cache** also
+  deletes the history of companies that were bought recently, and Yahoo no longer
+  serves it (6 companies on 2026-12-28).
 - Look-ahead-clean — ranking uses month-end data only, forward returns
   start the next month.
-- Ignores transaction costs, taxes, slippage. Equal weight, no risk
-  constraints.
+- Charges trading costs on turnover (`costBps`, 10 per side by default).
+  Ignores taxes and slippage. Equal weight, no risk constraints.
 
 ## Methodology notes
 
@@ -112,5 +124,5 @@ See `PLAN.md` for the original design rationale.
   default 0). Headline and rolling Sharpe use the same definition.
 - **Event-study t-stats** use Newey-West (HAC) standard errors, so the
   overlapping monthly cohorts don't inflate significance.
-- Reported strategy returns are in-sample, cost-free and concentration-heavy —
-  treat them as an upper bound, not an achievable forward expectation.
+- Reported strategy returns are in-sample and concentration-heavy. Treat them
+  as an upper bound, not an achievable forward expectation.
